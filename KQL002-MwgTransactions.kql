@@ -1,0 +1,48 @@
+// Save as the Kql002MwgTransactions workspace function with Since:datetime.
+// Map each trusted Syslog.HostName (lowercase) to the proxy IP MDE sees.
+let Gateways = datatable(Gateway:string, ProxyIP:string)[];
+let Ip = (s:string) { replace_regex(tolower(trim(@"\s+", s)), @"^::ffff:([0-9.]+)$", @"\1") };
+let Value = (message:string, keys:string) {
+    let pattern = strcat(@"(?i)(?:^\|?|\s|[^\\]\|)(?:", keys, @")=((?:\\.|[^|\\])*?)(?:\||\s+[a-z][\w.-]*=|$)");
+    trim(@"[\s""']+", extract(pattern, 1, message))
+};
+Syslog
+| where TimeGenerated >= Since
+| extend Gateway = tolower(trim_end(@"\.+", HostName))
+| lookup kind=inner Gateways on Gateway
+| extend ProxyIP = Ip(ProxyIP), Json = parse_json(SyslogMessage)
+| extend ClientIP = Ip(coalesce(tostring(Json.src), tostring(Json.clientIp), Value(SyslogMessage, "src|clientIp"))),
+    ClientPort = toint(coalesce(tostring(Json.spt), tostring(Json.srcPort), Value(SyslogMessage, "spt|srcPort|clientPort"))),
+    RequestUrl = coalesce(tostring(Json.url), tostring(Json.request), Value(SyslogMessage, "url|request")),
+    UserAgent = coalesce(tostring(Json.userAgent), Value(SyslogMessage, "userAgent|requestClientApplication|ua")),
+    User = coalesce(tostring(Json.usrName), tostring(Json.suser), Value(SyslogMessage, "usrName|suser|username")),
+    HttpStatus = toint(coalesce(tostring(Json.httpStatus), tostring(Json.status), Value(SyslogMessage, "httpStatus|status|statusCode"))),
+    HttpMethod = coalesce(tostring(Json.method), Value(SyslogMessage, "method|requestMethod")),
+    Action = coalesce(tostring(Json.action), Value(SyslogMessage, "action|act")),
+    BlockReason = coalesce(tostring(Json.blockReason), Value(SyslogMessage, "blockReason|reason")),
+    MatchedRule = coalesce(tostring(Json.ruleName), Value(SyslogMessage, "ruleName|matchedRule|policyRule")),
+    UrlCategory = coalesce(tostring(Json.urlCategories), Value(SyslogMessage, "urlCategories|urlCategory")),
+    DeviceTimeMs = tolong(coalesce(tostring(Json.devTime), Value(SyslogMessage, "devTime")))
+| extend MwgTime = coalesce(unixtime_milliseconds_todatetime(DeviceTimeMs), EventTime, TimeGenerated),
+    ParsedUrl = parse_url(iff(RequestUrl contains "://", RequestUrl, strcat("https://", RequestUrl))),
+    Reason = iff(BlockReason in~ ("-", "none", "n/a"), "", BlockReason),
+    IsAuthenticated = isnotempty(User) and User !in~ ("-", "anonymous", "unknown", "unauthenticated", "n/a"),
+    IsPowerShellAgent = UserAgent matches regex @"(?i)(?:^|[\s;(])(?:windowspowershell|powershell)/[0-9]"
+| where MwgTime >= Since and isnotempty(parse_ipv6(ClientIP)) and isnotempty(parse_ipv6(ProxyIP))
+| extend DestinationDomain = tolower(trim_end(@"\.+", tostring(ParsedUrl.Host))),
+    AssetExtension = extract(@"\.([a-z0-9]+)$", 1, tolower(tostring(ParsedUrl.Path))),
+    ClientPort = iff(ClientPort between (1 .. 65535), ClientPort, int(null)),
+    Outcome = case(
+        MatchedRule =~ "Block Unauthorised Client IPs" or Reason =~ "Block Unauthorised Client IPs"
+            or Reason contains "IP address of this device is not on our allowed list", "ClientNotAllowed",
+        HttpStatus == 407 or Reason contains "Authentication Required", "AuthRequired",
+        HttpStatus between (200 .. 299) and isempty(Reason)
+            and (isempty(Action) or Action in~ ("allow", "allowed", "pass"))
+            and (HttpMethod in~ ("GET", "POST", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS")
+                or (isempty(HttpMethod) and isnotempty(trim_start(@"/+", tostring(ParsedUrl.Path))))), "Allowed",
+        "Other")
+| extend DestinationDomain = iff((DestinationDomain matches regex @"\.[a-z][a-z0-9-]*$" or isnotnull(parse_ipv4(DestinationDomain)))
+    and DestinationDomain != Gateway and DestinationDomain != ProxyIP, DestinationDomain, "")
+| project MwgTime, MwgKey = hash_sha256(strcat(Gateway, "|", MwgTime, "|", SyslogMessage)), Gateway, ProxyIP,
+    ClientIP, ClientPort, DestinationDomain, AssetExtension, IsAuthenticated, IsPowerShellAgent,
+    Outcome, MatchedRule, UrlCategory, HttpStatus, HttpMethod

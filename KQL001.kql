@@ -1,0 +1,248 @@
+// KQL001: PowerShell proxy download and execution (Defender XDR, every 12 hours).
+// Populate both lists with the proxy endpoints observed in DeviceNetworkEvents.
+let ProxyIPs = dynamic([]);
+let ProxyHostNames = dynamic([]);
+let Lookback = 48h;
+let PowerShellNames = dynamic(["powershell.exe", "pwsh.exe"]);
+// Compare canonical addresses but display the configured IP, not the IPv6 lookup key.
+let ProxyMap = toscalar(
+    print Addresses = ProxyIPs
+    | mv-expand Address = Addresses to typeof(string)
+    | extend Address = trim(@"\s+", Address)
+    | where Address !contains "/"
+    | extend Key = parse_ipv6(Address)
+    | where isnotempty(Key)
+    | summarize make_bag(bag_pack(Key, Address))
+);
+let KnownProxy = (ip:string) { tostring(ProxyMap[parse_ipv6(ip)]) };
+let WebRequestPattern = @"(?:^|[\s;|({""'&])((?:invoke-webrequest|iwr)\s+[^;|\r\n]*)(\|[^;\r\n]*)?";
+let AssetExtensions = "ps1|txt|png|js|jpg|jpeg|gif|svg|css|ico|webp";
+let AssetExtensionPattern = strcat(@"^https?://[^/?#]+/[^?#]*\.(", AssetExtensions, @")(?:[?#]|$)");
+let AssetExtension = (url:string) {
+    extract(AssetExtensionPattern, 1, tolower(url))
+};
+// Only the -Uri value or first positional argument is the request URI. Quoted strings, hashtables and
+// subexpressions are masked so -Proxy, -Headers, -UserAgent or -OutFile values are never classified.
+let UriArgument = (request:string) {
+    let unquoted = replace_regex(tolower(request), @"[""'](https?://[^\s""'<>|(){};]+)[""']", @" \1 ");
+    let masked = replace_regex(unquoted, @"""[^""]*(?:""|$)|'[^']*(?:'|$)", " _ ");
+    let blocks = @"[@$]?[{(][^{}()]*(?:[})]|$)";
+    let args = strcat(" ", replace_regex(replace_regex(masked, blocks, " _ "), blocks, " _ "), " ");
+    coalesce(
+        extract(@"\s-uri?(?::\s*|\s+)(https?://[^\s<>|(){};]+|\$\w+)[\s)}]", 1, args),
+        extract(@"\s(?:[^\s-]\S*|-\w+:\S+|-(?:use[bd]|proxyuse|skip|preserve|allow|nodefault|noproxy|disable|passt|resume|verbose|debug)\w*)\s+(https?://[^\s<>|(){};]+|\$\w+)[\s)}]", 1, args))
+};
+let DestinationHost = (url:string) {
+    let host = tolower(trim_end(@"\.+", tostring(parse_url(iff(url contains "://", url, strcat("https://", url))).Host)));
+    iff(host !in~ (ProxyHostNames) and (host matches regex @"\.[a-z][a-z0-9-]*$"
+        or (isnotnull(parse_ipv4(host)) and isempty(KnownProxy(host)))), host, "")
+};
+let WindowsPath = (path:string) {
+    tolower(replace_string(path, "/", "\\"))
+};
+let PowerShellDownloads = materialize(
+    DeviceProcessEvents
+    | where Timestamp >= ago(Lookback) and ActionType == "ProcessCreated"
+    | where FileName in~ (PowerShellNames) and ProcessCommandLine has "proxyusedefaultcredentials"
+    // Keep each request's switches, URL and subsequent pipeline together.
+    | extend Cmd = tolower(ProcessCommandLine)
+    | mv-expand with_itemindex=RequestIndex Parts = extract_all(WebRequestPattern, Cmd)
+    | extend Request = tostring(Parts[0]), Pipeline = tostring(Parts[1])
+    | where Request matches regex @"\s-proxy(?:\s+|:)\S"
+        and Request matches regex @"\s-proxyusedefaultcredentials(?::(?:\$true|1))?(?:[\s)}""']|$)"
+    | extend UriArg = UriArgument(Request)
+    // A variable URI resolves only when every earlier literal assignment to that variable agrees.
+    // The null sentinel keeps rows without assignments in mv-apply.
+    | extend Assignments = array_concat(dynamic([null]), iff(UriArg startswith "$",
+        extract_all(@"(\$\w+)\s*=\s*[""'](https?://[^\s""']+)[""']", substring(Cmd, 0, indexof(Cmd, Request))), dynamic([])))
+    | mv-apply Assignment = Assignments to typeof(dynamic) on (
+        where tostring(Assignment[0]) == UriArg
+        | summarize AssignedUrls = make_set(tostring(Assignment[1]), 2)
+    )
+    | extend DownloadUrl = iff(UriArg startswith "$", iff(array_length(AssignedUrls) == 1, tostring(AssignedUrls[0]), ""), UriArg)
+    | project Timestamp, DeviceId, DeviceName, ReportId, PsKey = ProcessUniqueId, RequestIndex, DownloadUrl,
+        IsCradle = Pipeline matches regex @"\|\s*(?:iex|invoke-expression)(?:[\s|)}""']|$)"
+);
+let PowerShellWrites =
+    DeviceFileEvents
+    | where Timestamp >= ago(Lookback) and ActionType == "FileCreated"
+    | where InitiatingProcessFileName in~ (PowerShellNames) and isnotempty(InitiatingProcessUniqueId)
+    | where FolderPath has_any ("desktop", "temp", "tmp")
+    | extend DirectoryOrPath = trim_end(@"\\+", WindowsPath(FolderPath)), LowerName = tolower(FileName)
+    | where DirectoryOrPath matches regex @"\\(?:desktop|temp|tmp)(?:\\|$)"
+    | extend ArtifactPath = iff(DirectoryOrPath endswith strcat("\\", LowerName), DirectoryOrPath, strcat(DirectoryOrPath, "\\", LowerName))
+    | project DeviceId, PsKey = InitiatingProcessUniqueId, FileTime = Timestamp, ArtifactPath, LowerName,
+        IsTemp = DirectoryOrPath matches regex @"\\(?:temp|tmp)(?:\\|$)", FileOriginUrl;
+// Chains 1-2: prefer the first classifiable request, then try same-process network telemetry.
+let Cradles = materialize(
+    PowerShellDownloads
+    | where IsCradle
+    | extend DownloadExtension = AssetExtension(DownloadUrl)
+    | summarize arg_min(iff(isnotempty(DownloadExtension), RequestIndex, long(null)), DownloadUrl, DownloadExtension)
+        by Timestamp, DeviceId, DeviceName, ReportId, PsKey
+);
+let CradleHits = materialize(
+    union
+        (Cradles
+        | where isnotempty(DownloadExtension)
+        | extend DownloadTime = Timestamp, UrlSource = "CommandLine"),
+        (Cradles
+        | where isempty(DownloadExtension) and isnotempty(PsKey)
+        | extend RequestHost = DestinationHost(DownloadUrl)
+        | join kind=inner (
+            DeviceNetworkEvents
+            | where Timestamp >= ago(Lookback) and ActionType == "ConnectionSuccess"
+            | where InitiatingProcessFileName in~ (PowerShellNames) and isnotempty(InitiatingProcessUniqueId)
+            | where isnotempty(AssetExtension(RemoteUrl))
+            | project DeviceId, PsKey = InitiatingProcessUniqueId, NetworkTime = Timestamp, NetworkUrl = RemoteUrl
+        ) on DeviceId, PsKey
+        | where NetworkTime between (Timestamp .. (Timestamp + 2m))
+        | where isempty(RequestHost) or RequestHost == DestinationHost(NetworkUrl)
+        | summarize arg_min(NetworkTime, NetworkUrl) by Timestamp, DeviceId, DeviceName, ReportId, PsKey
+        | extend DownloadTime = NetworkTime, DownloadUrl = NetworkUrl, UrlSource = "Network")
+    | extend DownloadExtension = AssetExtension(DownloadUrl), DestinationDomain = DestinationHost(DownloadUrl)
+    | project Timestamp, DeviceId, DeviceName, ReportId, PsKey, DownloadTime, DownloadExtension, DestinationDomain, UrlSource
+);
+let CradleWrites =
+    CradleHits
+    | where isnotempty(PsKey)
+    | join kind=inner (PowerShellWrites) on DeviceId, PsKey
+    | where FileTime between (DownloadTime .. (DownloadTime + 60s))
+    | summarize arg_min(FileTime, ArtifactPath) by DeviceId, Timestamp, ReportId;
+let CradleAmsi =
+    CradleHits
+    | join kind=inner (
+        DeviceEvents
+        | where Timestamp >= ago(Lookback)
+        | where InitiatingProcessFileName in~ (PowerShellNames) or FileName in~ (PowerShellNames)
+        | where ActionType in ("AmsiScriptDetection", "ScriptContainedMaliciousContent")
+            or (ActionType == "AntivirusDetection" and
+                (FolderPath startswith "amsi:" or AdditionalFields has "AMSI" or AdditionalFields has "ScriptContainedMaliciousContent"))
+        | project DeviceId, AmsiTime = Timestamp
+    ) on DeviceId
+    | where AmsiTime between ((DownloadTime - 10m) .. (DownloadTime + 10m))
+    | summarize AmsiTime = min(AmsiTime) by DeviceId, Timestamp, ReportId;
+let CradleAlerts =
+    CradleHits
+    | join kind=leftouter (CradleWrites) on DeviceId, Timestamp, ReportId
+    | join kind=leftouter (CradleAmsi) on DeviceId, Timestamp, ReportId
+    | extend Chain = iff(DownloadExtension == "ps1", "1 - PowerShell script cradle", "2 - Disguised asset cradle"),
+        SuggestedSeverity = iff(isnotnull(AmsiTime), "High", "Medium")
+    | project Timestamp, DeviceId, DeviceName, ReportId, Chain, SuggestedSeverity,
+        DestinationDomain, DownloadExtension, UrlSource, FileTime, ArtifactPath, AmsiTime;
+// Chain 3: TCP connection results do not establish MWG HTTP or policy results.
+let PowerShellProxyConnections = materialize(
+    DeviceNetworkEvents
+    | where Timestamp >= ago(Lookback) and ActionType in ("ConnectionSuccess", "ConnectionFailed")
+    | where InitiatingProcessFileName in~ (PowerShellNames)
+    | extend ProxyIP = KnownProxy(RemoteIP)
+    | where isnotempty(ProxyIP)
+    | extend DestinationDomain = iff(ActionType == "ConnectionSuccess",
+        coalesce(DestinationHost(RemoteUrl), DestinationHost(UriArgument(tostring(extract_all(WebRequestPattern, tolower(InitiatingProcessCommandLine))[0][0])))), "")
+    | project Timestamp, DeviceId, DeviceName, ReportId, ActionType, ProxyIP, DestinationDomain,
+        PsKey = InitiatingProcessUniqueId
+);
+let ProxySwitches = materialize(
+    PowerShellProxyConnections
+    | where ActionType == "ConnectionSuccess" and Timestamp >= ago(24h)
+    | where isnotempty(DestinationDomain) and isnull(parse_ipv4(DestinationDomain))
+    | distinct Timestamp, DeviceId, DeviceName, ReportId, ProxyIP, DestinationDomain
+    | join kind=inner (
+        PowerShellProxyConnections
+        | where ActionType == "ConnectionFailed"
+        | distinct DeviceId, Timestamp, ReportId, ProxyIP
+        | project DeviceId, FailedTime = Timestamp, FailedProxyIP = ProxyIP
+    ) on DeviceId
+    | where FailedProxyIP != ProxyIP and FailedTime < Timestamp and FailedTime >= Timestamp - 6h
+    | summarize ProxyFailures = count(), FailedProxyIPs = make_set(FailedProxyIP, 16), FirstFailureTime = min(FailedTime)
+        by Timestamp, DeviceId, DeviceName, ReportId, ProxyIP, DestinationDomain
+    | where ProxyFailures >= 2
+);
+let ProxyBaseline =
+    union
+        (DeviceNetworkEvents
+        | where Timestamp >= ago(Lookback) and ActionType == "ConnectionSuccess" and isnotempty(RemoteUrl)
+        | where DeviceId in (ProxySwitches | distinct DeviceId)
+        | where RemoteIPType == "Public" or isnotempty(KnownProxy(RemoteIP))
+        | project DeviceId, Timestamp, DestinationDomain = DestinationHost(RemoteUrl)),
+        (PowerShellProxyConnections
+        | where ActionType == "ConnectionSuccess" and DeviceId in (ProxySwitches | distinct DeviceId)
+        | project DeviceId, Timestamp, DestinationDomain)
+    | where isnotempty(DestinationDomain)
+    | summarize FirstSeen = min(Timestamp) by DeviceId, DestinationDomain;
+let ProxyAlerts =
+    ProxySwitches
+    | join kind=inner (ProxyBaseline) on DeviceId, DestinationDomain
+    | where Timestamp == FirstSeen
+    | extend Chain = "3 - Proxy switch to first-observed domain (TCP heuristic)", SuggestedSeverity = "Medium"
+    | project Timestamp, DeviceId, DeviceName, ReportId, Chain, SuggestedSeverity,
+        DestinationDomain, ProxyIP, ProxyFailures, FailedProxyIPs, FirstFailureTime;
+// Chain 4: match the launched TEMP script and process lineage before counting dllhost egress.
+let TempScriptWrites = PowerShellWrites | where IsTemp and LowerName endswith ".js";
+let TempScripts =
+    union
+        (PowerShellDownloads
+        | where isnotempty(PsKey)
+        | join kind=inner (TempScriptWrites) on DeviceId, PsKey
+        | where FileTime between (Timestamp .. (Timestamp + 5m))
+        | project DeviceId, PsKey, FileTime, ArtifactPath, LowerName, FileOriginUrl,
+            DownloadHost = DestinationHost(DownloadUrl), ProxyEvidence = "CommandLine"),
+        (TempScriptWrites
+        | join kind=inner (
+            PowerShellProxyConnections
+            | where ActionType == "ConnectionSuccess" and isnotempty(PsKey)
+            | project DeviceId, PsKey, ProxyTime = Timestamp, DownloadHost = DestinationDomain
+        ) on DeviceId, PsKey
+        | where ProxyTime between ((FileTime - 2m) .. FileTime)
+        | summarize arg_max(ProxyTime, DownloadHost) by DeviceId, PsKey, FileTime, ArtifactPath, LowerName, FileOriginUrl
+        | extend ProxyEvidence = "Network")
+    | extend EvidenceRank = 2 * toint(isnotempty(DownloadHost)) + toint(ProxyEvidence == "Network")
+    | summarize arg_max(EvidenceRank, DownloadHost, ProxyEvidence) by DeviceId, PsKey, FileTime, ArtifactPath, LowerName, FileOriginUrl
+    | extend DestinationDomain = coalesce(DestinationHost(FileOriginUrl), DownloadHost);
+let WscriptRuns =
+    DeviceProcessEvents
+    | where Timestamp >= ago(Lookback) and ActionType == "ProcessCreated" and FileName =~ "wscript.exe"
+    | where InitiatingProcessFileName in~ (PowerShellNames) and isnotempty(InitiatingProcessUniqueId) and isnotempty(ProcessUniqueId)
+    // Only the first argument after host options is the script, not subsequent .js arguments.
+    | extend Script = WindowsPath(trim('"', extract(@'(?i)^\s*(?:"[^"]+"|\S+)(?:\s+/+\S+)*\s+("[^"]+\.js"|[^\s"]+\.js)(?:\s|$)', 1, ProcessCommandLine)))
+    | where isnotempty(Script)
+    | project DeviceId, PsKey = InitiatingProcessUniqueId, WscriptKey = ProcessUniqueId, WscriptTime = Timestamp,
+        Script, LowerName = extract(@"[^\\]+$", 0, Script)
+    | join kind=inner (TempScripts) on DeviceId, PsKey, LowerName
+    | where WscriptTime between (FileTime .. (FileTime + 5m))
+    | extend Short = extract_all(@"^(.+\\[^\\]{1,6})~[0-9]+(\\.+)$", Script)[0]
+    | where Script == ArtifactPath
+        or (Script matches regex @"^[^:\\]+(?:\\|$)" and ArtifactPath endswith strcat("\\", trim_start(@"^\.\\", Script)))
+        or (isnotnull(Short) and replace_string(ArtifactPath, " ", "") startswith replace_string(tostring(Short[0]), " ", "")
+            and ArtifactPath endswith tostring(Short[1]))
+    | summarize arg_max(FileTime, ArtifactPath, DestinationDomain, ProxyEvidence), Paths = make_set(ArtifactPath, 2)
+        by DeviceId, WscriptKey, WscriptTime
+    | where array_length(Paths) == 1;
+let DllhostAlerts =
+    DeviceProcessEvents
+    | where Timestamp >= ago(Lookback) and ActionType == "ProcessCreated" and FileName =~ "dllhost.exe"
+    | where InitiatingProcessFileName =~ "wscript.exe" and isnotempty(InitiatingProcessUniqueId) and isnotempty(ProcessUniqueId)
+    | project Timestamp, DeviceId, DeviceName, ReportId, WscriptKey = InitiatingProcessUniqueId, DllhostKey = ProcessUniqueId
+    | join kind=inner (WscriptRuns) on DeviceId, WscriptKey
+    | where Timestamp between (WscriptTime .. (WscriptTime + 2m))
+    | join kind=inner (
+        DeviceNetworkEvents
+        | where Timestamp >= ago(Lookback) and ActionType == "ConnectionSuccess" and InitiatingProcessFileName =~ "dllhost.exe"
+        | where isnotempty(InitiatingProcessUniqueId)
+        | extend ViaKnownProxy = isnotempty(KnownProxy(RemoteIP))
+        | where RemoteIPType == "Public" or ViaKnownProxy
+        | project DeviceId, DllhostKey = InitiatingProcessUniqueId, ConnectionTime = Timestamp,
+            ConnectionReportId = ReportId, EgressDomain = DestinationHost(RemoteUrl), ViaKnownProxy
+    ) on DeviceId, DllhostKey
+    | where ConnectionTime between (Timestamp .. (Timestamp + 5m))
+    | distinct Timestamp, DeviceId, DeviceName, ReportId, FileTime, ArtifactPath, WscriptTime, DestinationDomain, ProxyEvidence,
+        ConnectionTime, ConnectionReportId, EgressDomain, ViaKnownProxy
+    | summarize OutboundConnections = count(), ProxyConnections = countif(ViaKnownProxy),
+        SameDomainConnections = countif(isnotempty(DestinationDomain) and EgressDomain == DestinationDomain),
+        FirstOutboundTime = min(ConnectionTime)
+        by Timestamp, DeviceId, DeviceName, ReportId, FileTime, ArtifactPath, WscriptTime, DestinationDomain, ProxyEvidence
+    | extend Chain = "4 - TEMP JavaScript to WScript and dllhost egress", SuggestedSeverity = "High", DownloadExtension = "js";
+union CradleAlerts, ProxyAlerts, DllhostAlerts
+| project Timestamp, DeviceId, DeviceName, ReportId, Chain, SuggestedSeverity, DestinationDomain, DownloadExtension,
+    UrlSource, FileTime, ArtifactPath, WscriptTime, AmsiTime, ProxyEvidence, ProxyIP, ProxyFailures, FailedProxyIPs, FirstFailureTime,
+    FirstOutboundTime, OutboundConnections, ProxyConnections, SameDomainConnections
