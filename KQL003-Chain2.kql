@@ -1,0 +1,87 @@
+// KQL003 chain 2 (R3): PowerShell proxy cradle that downloads a disguised asset (.txt, .png, .js, ...) and pipes it to iex. Informational alert.
+let AlertEnd = bin(now() - 15m, 30m);
+let AlertStart = AlertEnd - 30m;
+let Shells = dynamic(["powershell.exe", "pwsh.exe"]);
+let Ip = (s:string) { replace_regex(tolower(trim(@"\s+", s)), @"^::ffff:([0-9.]+)$", @"\1") };
+let InAlertWindow = (t:datetime) { t >= AlertStart and t < AlertEnd };
+let HostOf = (url:string) {
+    tolower(trim_end(@"\.+", tostring(parse_url(iff(url contains "://", url, strcat("https://", url))).Host)))
+};
+let WinPath = (path:string) { tolower(replace_string(path, "/", "\\")) };
+let Web = materialize(
+    Kql002MwgTransactions(AlertStart - 6h - 2m)
+    | where Outcome in ("AuthRequired", "ClientNotAllowed")
+        or (Outcome == "Allowed" and isnotempty(DestinationDomain) and MwgTime >= AlertStart - iff(IsPowerShellAgent, 17m, 7m))
+);
+let Links = materialize(
+    DeviceNetworkEvents
+    | where TimeGenerated >= AlertStart - 19m and ActionType == "ConnectionSuccess"
+    | extend IsDll = InitiatingProcessFileName =~ "dllhost.exe"
+    | where InitiatingProcessFileName in~ (Shells) or IsDll
+    | where isnotempty(InitiatingProcessUniqueId)
+    | extend ProxyIP = Ip(RemoteIP)
+    | where ProxyIP in (Web | distinct ProxyIP)
+    | extend Cmd = tolower(InitiatingProcessCommandLine)
+    | extend CmdUrl = extract(@"(?:\b(?:invoke-webrequest|iwr)\s+|\s-uri(?:\s+|:))[""']?(https?://[^\s""'<>|);{}]+)", 1, Cmd),
+        IsCradle = Cmd matches regex @"(?:^|[\s;|({""'&])(?:invoke-webrequest|iwr)(?:[\s;|)}""']|$)"
+            and Cmd matches regex @"(?:^|[\s;|({""'])-proxy(?:[\s:]|$)"
+            and Cmd matches regex @"(?:^|[\s;|({""'])-proxyusedefaultcredentials(?:[\s;|)}""':]|$)"
+            and Cmd matches regex @"\|\s*(?:iex|invoke-expression)(?:[\s;|)}""']|$)"
+    | project DeviceId, DeviceName, ProcKey = InitiatingProcessUniqueId, IsDll, IsCradle,
+        NetTime = TimeGenerated, NetReportId = ReportId, ProcTime = InitiatingProcessCreationTime, ClientIP = Ip(LocalIP), ProxyIP,
+        LocalPort, CmdHost = HostOf(CmdUrl), NetHost = HostOf(RemoteUrl), Slot = bin(TimeGenerated, 2m)
+    | join kind=inner (
+        Web
+        | where Outcome == "Allowed"
+        | mv-expand Slot = range(bin(MwgTime - 2m, 2m), bin(MwgTime + 2m, 2m), 2m) to typeof(datetime)
+    ) on ClientIP, ProxyIP, Slot
+    | where abs(MwgTime - NetTime) <= 2m
+    | where iff(IsDll, isnotnull(ClientPort) or not(IsPowerShellAgent), IsPowerShellAgent and IsAuthenticated)
+    | where iff(isnotnull(ClientPort), LocalPort == ClientPort, DestinationDomain == NetHost or (not(IsDll) and DestinationDomain == CmdHost))
+    | summarize arg_min(abs(MwgTime - NetTime), DeviceId, DeviceName, ProcKey, IsDll, NetReportId, ProcTime, IsCradle),
+        Identities = make_set(strcat(DeviceId, ":", ProcKey), 2)
+        by MwgKey, MwgTime, ClientIP, Gateway, ProxyIP, DestinationDomain, AssetExtension, UrlCategory, HttpStatus
+    | where array_length(Identities) == 1
+);
+let PsWeb = Links | where not(IsDll);
+let Cradles = materialize(
+    PsWeb
+    | where InAlertWindow(MwgTime) and IsCradle
+    | where AssetExtension in ("txt", "png", "js", "jpg", "jpeg", "gif", "svg", "css", "ico", "webp")
+    | where MwgTime between ((ProcTime - 2m) .. (ProcTime + 5m))
+);
+let Writes =
+    DeviceFileEvents
+    | where TimeGenerated >= AlertStart - 12m and ActionType == "FileCreated"
+    | where InitiatingProcessFileName in~ (Shells) and isnotempty(InitiatingProcessUniqueId)
+    | where FolderPath has_any ("temp", "tmp", "desktop")
+    | extend Path = trim_end(@"\\+", WinPath(FolderPath)), Name = tolower(FileName)
+    | where Path matches regex @"\\(?:temp|tmp|desktop)(?:\\|$)"
+    | project DeviceId, ProcKey = InitiatingProcessUniqueId, FileTime = TimeGenerated,
+        ArtifactPath = iff(Path endswith strcat("\\", Name), Path, strcat(Path, "\\", Name)),
+        IsTemp = Path matches regex @"\\(?:temp|tmp)(?:\\|$)", OriginDomain = HostOf(FileOriginUrl), Name;
+let CradleWrites =
+    Cradles
+    | join kind=inner Writes on DeviceId, ProcKey
+    | where FileTime between ((MwgTime - 2m) .. (MwgTime + 60s))
+    | summarize arg_min(FileTime, ArtifactPath) by MwgKey;
+let CradleAmsi =
+    Cradles
+    | join kind=inner (
+        DeviceEvents
+        | where TimeGenerated >= AlertStart - 10m
+        | where InitiatingProcessFileName in~ (Shells) or FileName in~ (Shells)
+        | where ActionType in ("AmsiScriptDetection", "ScriptContainedMaliciousContent")
+            or (ActionType == "AntivirusDetection" and (FolderPath startswith "amsi:"
+                or tostring(AdditionalFields) contains "amsi:"
+                or tostring(AdditionalFields) contains "ScriptContainedMaliciousContent"))
+        | project DeviceId, AmsiTime = TimeGenerated
+    ) on DeviceId
+    | where abs(AmsiTime - MwgTime) <= 10m
+    | summarize AmsiTime = min(AmsiTime) by MwgKey;
+Cradles
+| join kind=leftouter CradleWrites on MwgKey
+| join kind=leftouter CradleAmsi on MwgKey
+| project TimeGenerated = MwgTime, DeviceId, DeviceName, MdeReportId = NetReportId, ClientIP, Gateway, ProxyIP,
+    DestinationDomain, AssetExtension, UrlCategory, HttpStatus, FileTime, ArtifactPath, AmsiTime,
+    Chain = "2 (R3)"

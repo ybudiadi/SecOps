@@ -1,0 +1,45 @@
+// KQL003 correlation: one aggregated alert when 3 or more distinct chain rules (KQL003-Chain1 to 4) alert on the same host within the window. Medium at 3 distinct rules, High at 4 or more.
+let Window = 24h;
+let MediumAt = 3;
+let HighAt = 4;
+let AlertEnd = bin(now() - 15m, 30m);
+let AlertStart = AlertEnd - 30m;
+let ChainRules = datatable(AlertName:string, Chain:string)
+[
+    "MDE and MWG: chain 1 (R2c) PowerShell cradle fetching a .ps1", "1 (R2c)",
+    "MDE and MWG: chain 2 (R3) PowerShell cradle fetching a disguised asset", "2 (R3)",
+    "MDE and MWG: chain 3 proxy challenge and blocks, then first-seen destination", "3",
+    "MDE and MWG: chain 4 (D1A) TEMP JavaScript, wscript and dllhost callback", "4 (D1A)"
+];
+let ChainAlerts = materialize(
+    SecurityAlert
+    | where TimeGenerated >= AlertStart - Window and TimeGenerated < AlertEnd
+    | lookup kind=inner ChainRules on AlertName
+    | summarize arg_min(TimeGenerated, AlertName, Chain, Entities) by SystemAlertId
+    | mv-apply Entity = parse_json(Entities) on (
+        where Entity.Type == "host" and isnotempty(tostring(Entity.HostName))
+        | project Host = tolower(strcat(tostring(Entity.HostName), iff(isnotempty(tostring(Entity.DnsDomain)), strcat(".", tostring(Entity.DnsDomain)), "")))
+    )
+    | project AlertTime = TimeGenerated, SystemAlertId, AlertName, Chain, Host
+);
+ChainAlerts
+| where AlertTime >= AlertStart
+| join kind=inner (
+    ChainAlerts
+    | project Host, PriorTime = AlertTime, PriorId = SystemAlertId, PriorName = AlertName, PriorChain = Chain
+) on Host
+| where PriorTime > AlertTime - Window and (PriorTime < AlertTime or (PriorTime == AlertTime and strcmp(PriorId, SystemAlertId) <= 0))
+| summarize RuleSet = make_set(PriorName), ChainSet = make_set(PriorChain), AlertIds = make_set(PriorId, 20),
+    BeforeSet = make_set_if(PriorName, PriorId != SystemAlertId),
+    FirstAlert = min(PriorTime), LastAlert = max(PriorTime)
+    by Host, SystemAlertId, AlertTime
+| extend DistinctRules = array_length(RuleSet), DistinctBefore = array_length(BeforeSet)
+| extend AlertSeverity = case(
+    DistinctRules >= HighAt and DistinctBefore < HighAt, "High",
+    DistinctRules >= MediumAt and DistinctBefore < MediumAt, "Medium",
+    "")
+| where isnotempty(AlertSeverity)
+| summarize arg_max(DistinctRules, *) by Host
+| project TimeGenerated = AlertTime, AlertSeverity, Host, DistinctRules,
+    RuleNames = strcat_array(array_sort_asc(RuleSet), "; "), Chains = strcat_array(array_sort_asc(ChainSet), ", "),
+    WindowHours = toint(Window / 1h), FirstAlert, LastAlert, TriggerAlertId = SystemAlertId, AlertIds
