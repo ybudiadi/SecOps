@@ -1,0 +1,10 @@
+let PowerShellProxyConnections =
+    DeviceNetworkEvents
+    | where TimeGenerated >= ProxyHistoryStart and TimeGenerated < EvidenceEnd
+    | where ActionType in ("ConnectionSuccess", "ConnectionFailed") and InitiatingProcessFileName in~ (PowerShellNames)
+    | extend ProxyIP = KnownProxy(RemoteIP)
+    | where isnotempty(ProxyIP)
+    | extend DestinationDomain = iff(ActionType == "ConnectionSuccess",
+        coalesce(DestinationHost(RemoteUrl), DestinationHost(UriArgument(tostring(extract_all(WebRequestPattern, tolower(InitiatingProcessCommandLine))[0][0])))), "")
+    | project Timestamp = TimeGenerated, DeviceId, DeviceName, ReportId, ActionType, ProxyIP, DestinationDomain,
+        PsKey = InitiatingProcessUniqueId;

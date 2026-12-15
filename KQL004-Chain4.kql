@@ -1,0 +1,78 @@
+let WindowsPath = (path:string) { tolower(replace_string(path, "/", "\\")) };
+let TempScriptWrites = materialize(
+    DeviceFileEvents
+    | where TimeGenerated >= EvidenceStart - 12m and TimeGenerated < EvidenceEnd
+    | where ActionType == "FileCreated" and FileName endswith ".js"
+    | where InitiatingProcessFileName in~ (PowerShellNames) and isnotempty(InitiatingProcessUniqueId)
+    | extend DirectoryOrPath = trim_end(@"\\+", WindowsPath(FolderPath)), LowerName = tolower(FileName)
+    | where DirectoryOrPath matches regex @"\\(?:temp|tmp)(?:\\|$)"
+    | extend ArtifactPath = iff(DirectoryOrPath endswith strcat("\\", LowerName), DirectoryOrPath, strcat(DirectoryOrPath, "\\", LowerName))
+    | project DeviceId, PsKey = InitiatingProcessUniqueId, FileTime = TimeGenerated, ArtifactPath, LowerName, FileOriginUrl
+);
+let TempScripts =
+    union
+        (PowerShellDownloads
+        | where isnotempty(PsKey)
+        | join kind=inner (TempScriptWrites) on DeviceId, PsKey
+        | where FileTime between (Timestamp .. (Timestamp + 5m))
+        | project DeviceId, PsKey, FileTime, ArtifactPath, LowerName, FileOriginUrl,
+            DownloadHost = DestinationHost(DownloadUrl), ProxyEvidence = "CommandLine"),
+        (TempScriptWrites
+        | join kind=inner (
+            PowerShellProxyConnections
+            | where ActionType == "ConnectionSuccess" and isnotempty(PsKey)
+            | project DeviceId, PsKey, ProxyTime = Timestamp, DownloadHost = DestinationDomain
+        ) on DeviceId, PsKey
+        | where ProxyTime between ((FileTime - 2m) .. FileTime)
+        | summarize arg_max(ProxyTime, DownloadHost) by DeviceId, PsKey, FileTime, ArtifactPath, LowerName, FileOriginUrl
+        | extend ProxyEvidence = "Network")
+    | extend EvidenceRank = 2 * toint(isnotempty(DownloadHost)) + toint(ProxyEvidence == "Network")
+    | summarize arg_max(EvidenceRank, DownloadHost, ProxyEvidence) by DeviceId, PsKey, FileTime, ArtifactPath, LowerName, FileOriginUrl
+    | extend DestinationDomain = coalesce(DestinationHost(FileOriginUrl), DownloadHost);
+let WscriptRuns =
+    DeviceProcessEvents
+    | where TimeGenerated >= EvidenceStart - 7m and TimeGenerated < EvidenceEnd
+    | where ActionType == "ProcessCreated" and FileName =~ "wscript.exe"
+    | where InitiatingProcessFileName in~ (PowerShellNames) and isnotempty(InitiatingProcessUniqueId) and isnotempty(ProcessUniqueId)
+    | extend Script = WindowsPath(trim('"', extract(@'(?i)^\s*(?:"[^"]+"|\S+)(?:\s+/+\S+)*\s+("[^"]+\.js"|[^\s"]+\.js)(?:\s|$)', 1, ProcessCommandLine)))
+    | where isnotempty(Script)
+    | project DeviceId, PsKey = InitiatingProcessUniqueId, WscriptKey = ProcessUniqueId, WscriptTime = TimeGenerated,
+        Script, LowerName = extract(@"[^\\]+$", 0, Script)
+    | join kind=inner (TempScripts) on DeviceId, PsKey, LowerName
+    | where WscriptTime between (FileTime .. (FileTime + 5m))
+    | extend Short = extract_all(@"^(.+\\[^\\]{1,6})~[0-9]+(\\.+)$", Script)[0]
+    | where Script == ArtifactPath
+        or (Script matches regex @"^[^:\\]+(?:\\|$)" and ArtifactPath endswith strcat("\\", trim_start(@"^\.\\", Script)))
+        or (isnotnull(Short) and replace_string(ArtifactPath, " ", "") startswith replace_string(tostring(Short[0]), " ", "")
+            and ArtifactPath endswith tostring(Short[1]))
+    | summarize arg_max(FileTime, ArtifactPath, DestinationDomain, ProxyEvidence), Paths = make_set(ArtifactPath, 2)
+        by DeviceId, WscriptKey, WscriptTime
+    | where array_length(Paths) == 1;
+DeviceProcessEvents
+| where TimeGenerated >= EvidenceStart - 5m and TimeGenerated < EvidenceEnd
+| where ActionType == "ProcessCreated" and FileName =~ "dllhost.exe"
+| where InitiatingProcessFileName =~ "wscript.exe" and isnotempty(InitiatingProcessUniqueId) and isnotempty(ProcessUniqueId)
+| project Timestamp = TimeGenerated, DeviceId, DeviceName, ReportId, WscriptKey = InitiatingProcessUniqueId, DllhostKey = ProcessUniqueId
+| join kind=inner (WscriptRuns) on DeviceId, WscriptKey
+| where Timestamp between (WscriptTime .. (WscriptTime + 2m))
+| join kind=inner (
+    DeviceNetworkEvents
+    // Include the full five-minute callback period for launches just before the slice closes.
+    | where TimeGenerated between ((EvidenceStart - 5m) .. (EvidenceEnd + 5m))
+    | where ActionType == "ConnectionSuccess" and InitiatingProcessFileName =~ "dllhost.exe"
+    | where isnotempty(InitiatingProcessUniqueId)
+    | extend ViaKnownProxy = isnotempty(KnownProxy(RemoteIP))
+    | where RemoteIPType == "Public" or ViaKnownProxy
+    | project DeviceId, DllhostKey = InitiatingProcessUniqueId, ConnectionTime = TimeGenerated,
+        ConnectionReportId = ReportId, EgressDomain = DestinationHost(RemoteUrl), ViaKnownProxy
+) on DeviceId, DllhostKey
+| where ConnectionTime between (Timestamp .. (Timestamp + 5m))
+| distinct Timestamp, DeviceId, DeviceName, ReportId, FileTime, ArtifactPath, WscriptTime, DestinationDomain, ProxyEvidence,
+    ConnectionTime, ConnectionReportId, EgressDomain, ViaKnownProxy
+| summarize OutboundConnections = count(), ProxyConnections = countif(ViaKnownProxy),
+    SameDomainConnections = countif(isnotempty(DestinationDomain) and EgressDomain == DestinationDomain),
+    FirstOutboundTime = min(ConnectionTime)
+    by Timestamp, DeviceId, DeviceName, ReportId, FileTime, ArtifactPath, WscriptTime, DestinationDomain, ProxyEvidence
+| where FirstOutboundTime >= EvidenceStart and FirstOutboundTime < EvidenceEnd
+| project TimeGenerated = FirstOutboundTime, DeviceId, DeviceName, ReportId, DllhostTime = Timestamp, FileTime,
+    ArtifactPath, WscriptTime, DestinationDomain, ProxyEvidence, OutboundConnections, ProxyConnections, SameDomainConnections

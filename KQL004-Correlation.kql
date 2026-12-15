@@ -1,0 +1,37 @@
+// The deployment prepends SourceRules and appends the fixed-severity rule filter.
+let Window = 24h;
+let AlertEnd = bin(now() - 15m, 30m);
+let AlertStart = AlertEnd - 30m;
+let ChainAlerts = materialize(
+    SecurityAlert
+    | where TimeGenerated >= AlertStart - Window and TimeGenerated < AlertEnd
+    | where AlertSeverity =~ "Informational" and isnotempty(SystemAlertId)
+    | lookup kind=inner SourceRules on AlertName
+    | extend Details = parse_json(tostring(parse_json(ExtendedProperties)["Custom Details"]))
+    | extend DeviceId = tolower(trim(@"\s+", iff(isnotnull(array_length(Details.DeviceId)),
+        iff(array_length(Details.DeviceId) == 1, tostring(Details.DeviceId[0]), ""), tostring(Details.DeviceId)))),
+        DeviceName = coalesce(tostring(Details.DeviceName[0]), tostring(Details.DeviceName))
+    | where isnotempty(DeviceId)
+    | summarize arg_min(TimeGenerated, DeviceName) by DeviceId, AlertName, SystemAlertId
+    | project-rename AlertTime = TimeGenerated
+);
+ChainAlerts
+| where AlertTime >= AlertStart
+| summarize DeviceName = take_any(DeviceName) by DeviceId, AlertTime
+| join kind=inner (
+    ChainAlerts
+    | project DeviceId, PriorTime = AlertTime, PriorRule = AlertName, SystemAlertId
+) on DeviceId
+| where PriorTime between ((AlertTime - Window) .. AlertTime)
+| summarize RuleSet = make_set(PriorRule), BeforeSet = make_set_if(PriorRule, PriorTime < AlertTime),
+    AlertIds = make_set(SystemAlertId, 20), FirstAlert = min(PriorTime)
+    by DeviceId, AlertTime, DeviceName
+| extend DistinctRules = array_length(RuleSet), DistinctBefore = array_length(BeforeSet)
+| extend AlertSeverity = case(
+    DistinctRules >= 4 and DistinctBefore < 4, "High",
+    DistinctRules == 3 and DistinctBefore < 3, "Medium",
+    "")
+| where isnotempty(AlertSeverity)
+| summarize arg_max(DistinctRules, *) by DeviceId
+| project TimeGenerated = AlertTime, DeviceId, DeviceName, AlertSeverity, DistinctRules,
+    RuleNames = strcat_array(array_sort_asc(RuleSet), "; "), FirstAlert, AlertIds

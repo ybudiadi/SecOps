@@ -1,0 +1,30 @@
+// KQL004 scheduled rules: the deployment prepends ProxyIPs and ProxyHostNames.
+let HistoryStart = ago(2d);
+let EvidenceEnd = bin(now() - 15m, 30m);
+let EvidenceStart = EvidenceEnd - 30m;
+let PowerShellNames = dynamic(["powershell.exe", "pwsh.exe"]);
+let ProxyMap = toscalar(
+    print Addresses = ProxyIPs
+    | mv-expand Address = Addresses to typeof(string)
+    | extend Address = trim(@"\s+", Address)
+    | where Address !contains "/"
+    | extend Key = parse_ipv6(Address)
+    | where isnotempty(Key)
+    | summarize make_bag(bag_pack(Key, Address))
+);
+let KnownProxy = (ip:string) { tostring(ProxyMap[parse_ipv6(ip)]) };
+let WebRequestPattern = @"(?:^|[\s;|({""'&])((?:invoke-webrequest|iwr)\s+[^;|\r\n]*)(\|[^;\r\n]*)?";
+let UriArgument = (request:string) {
+    let unquoted = replace_regex(tolower(request), @"[""'](https?://[^\s""'<>|(){};]+)[""']", @" \1 ");
+    let masked = replace_regex(unquoted, @"""[^""]*(?:""|$)|'[^']*(?:'|$)", " _ ");
+    let blocks = @"[@$]?[{(][^{}()]*(?:[})]|$)";
+    let args = strcat(" ", replace_regex(replace_regex(masked, blocks, " _ "), blocks, " _ "), " ");
+    coalesce(
+        extract(@"\s-uri?(?::\s*|\s+)(https?://[^\s<>|(){};]+|\$\w+)[\s)}]", 1, args),
+        extract(@"\s(?:[^\s-]\S*|-\w+:\S+|-(?:use[bd]|proxyuse|skip|preserve|allow|nodefault|noproxy|disable|passt|resume|verbose|debug)\w*)\s+(https?://[^\s<>|(){};]+|\$\w+)[\s)}]", 1, args))
+};
+let DestinationHost = (url:string) {
+    let host = tolower(trim_end(@"\.+", tostring(parse_url(iff(url contains "://", url, strcat("https://", url))).Host)));
+    iff(host !in~ (ProxyHostNames) and (host matches regex @"\.[a-z][a-z0-9-]*$"
+        or (isnotnull(parse_ipv4(host)) and isempty(KnownProxy(host)))), host, "")
+};

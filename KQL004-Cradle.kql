@@ -1,0 +1,32 @@
+// Chain 1 and 2 use the same evidence; the deployed rules select disjoint extensions.
+let AssetExtension = (url:string) {
+    extract(@"^https?://[^/?#]+/[^?#]*\.(ps1|txt|png|js|jpg|jpeg|gif|svg|css|ico|webp)(?:[?#]|$)", 1, tolower(url))
+};
+let Cradles = materialize(
+    PowerShellDownloads
+    | where IsCradle
+    | extend DownloadExtension = AssetExtension(DownloadUrl)
+    | summarize arg_min(iff(isnotempty(DownloadExtension), RequestIndex, long(null)), DownloadUrl, DownloadExtension)
+        by Timestamp, DeviceId, DeviceName, ReportId, PsKey
+);
+union
+    (Cradles
+    | where isnotempty(DownloadExtension)
+    | extend UrlSource = "CommandLine"),
+    (Cradles
+    | where isempty(DownloadExtension) and isnotempty(PsKey)
+    | extend RequestHost = DestinationHost(DownloadUrl)
+    | join kind=inner (
+        DeviceNetworkEvents
+        | where TimeGenerated between (EvidenceStart .. (EvidenceEnd + 2m))
+        | where ActionType == "ConnectionSuccess" and InitiatingProcessFileName in~ (PowerShellNames)
+        | where isnotempty(InitiatingProcessUniqueId) and isnotempty(AssetExtension(RemoteUrl))
+        | project DeviceId, PsKey = InitiatingProcessUniqueId, NetworkTime = TimeGenerated, NetworkUrl = RemoteUrl
+    ) on DeviceId, PsKey
+    | where NetworkTime between (Timestamp .. (Timestamp + 2m))
+    | where isempty(RequestHost) or RequestHost == DestinationHost(NetworkUrl)
+    | summarize arg_min(NetworkTime, NetworkUrl) by Timestamp, DeviceId, DeviceName, ReportId, PsKey
+    | extend DownloadUrl = NetworkUrl, DownloadExtension = AssetExtension(NetworkUrl), UrlSource = "Network")
+| where isnotempty(DownloadExtension) and (DownloadExtension == "ps1") == DetectPs1
+| project TimeGenerated = Timestamp, DeviceId, DeviceName, ReportId, DownloadExtension,
+    DestinationDomain = DestinationHost(DownloadUrl), UrlSource

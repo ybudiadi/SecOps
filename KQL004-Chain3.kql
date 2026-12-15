@@ -1,0 +1,36 @@
+// MDE reports TCP outcomes, not HTTP authentication or gateway policy decisions.
+let ProxyConnections = materialize(PowerShellProxyConnections);
+let ProxySwitches = materialize(
+    ProxyConnections
+    | where ActionType == "ConnectionSuccess" and Timestamp >= EvidenceStart
+    | where isnotempty(DestinationDomain) and isnull(parse_ipv4(DestinationDomain))
+    | distinct Timestamp, DeviceId, DeviceName, ReportId, ProxyIP, DestinationDomain
+    | join kind=inner (
+        ProxyConnections
+        | where ActionType == "ConnectionFailed" and Timestamp >= EvidenceStart - 6h
+        | distinct DeviceId, Timestamp, ReportId, ProxyIP
+        | project DeviceId, FailedTime = Timestamp, FailedProxyIP = ProxyIP
+    ) on DeviceId
+    | where FailedProxyIP != ProxyIP and FailedTime < Timestamp and FailedTime >= Timestamp - 6h
+    | summarize ProxyFailures = count(), FailedProxyIPs = make_set(FailedProxyIP, 16), FirstFailureTime = min(FailedTime)
+        by Timestamp, DeviceId, DeviceName, ReportId, ProxyIP, DestinationDomain
+    | where ProxyFailures >= 2
+);
+let ProxyBaseline =
+    union
+        (DeviceNetworkEvents
+        | where TimeGenerated >= HistoryStart and TimeGenerated < EvidenceEnd
+        | where ActionType == "ConnectionSuccess" and isnotempty(RemoteUrl)
+        | where DeviceId in (ProxySwitches | distinct DeviceId)
+        | where RemoteIPType == "Public" or isnotempty(KnownProxy(RemoteIP))
+        | project DeviceId, Timestamp = TimeGenerated, DestinationDomain = DestinationHost(RemoteUrl)),
+        (ProxyConnections
+        | where ActionType == "ConnectionSuccess" and DeviceId in (ProxySwitches | distinct DeviceId)
+        | project DeviceId, Timestamp, DestinationDomain)
+    | where isnotempty(DestinationDomain)
+    | summarize FirstSeen = min(Timestamp) by DeviceId, DestinationDomain;
+ProxySwitches
+| join kind=inner (ProxyBaseline) on DeviceId, DestinationDomain
+| where Timestamp == FirstSeen
+| project TimeGenerated = Timestamp, DeviceId, DeviceName, ReportId, DestinationDomain,
+    ProxyIP, ProxyFailures, FailedProxyIPs, FirstFailureTime

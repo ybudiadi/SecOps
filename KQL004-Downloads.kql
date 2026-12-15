@@ -1,0 +1,20 @@
+let PowerShellDownloads =
+    DeviceProcessEvents
+    | where TimeGenerated >= DownloadStart and TimeGenerated < EvidenceEnd
+        and ActionType == "ProcessCreated"
+    | where FileName in~ (PowerShellNames) and ProcessCommandLine has "proxyusedefaultcredentials"
+    | extend Cmd = tolower(ProcessCommandLine)
+    | mv-expand with_itemindex=RequestIndex Parts = extract_all(WebRequestPattern, Cmd)
+    | extend Request = tostring(Parts[0]), Pipeline = tostring(Parts[1])
+    | where Request matches regex @"\s-proxy(?:\s+|:)\S"
+        and Request matches regex @"\s-proxyusedefaultcredentials(?::(?:\$true|1))?(?:[\s)}""']|$)"
+    | extend UriArg = UriArgument(Request)
+    | extend Assignments = array_concat(dynamic([null]), iff(UriArg startswith "$",
+        extract_all(@"(\$\w+)\s*=\s*[""'](https?://[^\s""']+)[""']", substring(Cmd, 0, indexof(Cmd, Request))), dynamic([])))
+    | mv-apply Assignment = Assignments to typeof(dynamic) on (
+        where tostring(Assignment[0]) == UriArg
+        | summarize AssignedUrls = make_set(tostring(Assignment[1]), 2)
+    )
+    | extend DownloadUrl = iff(UriArg startswith "$", iff(array_length(AssignedUrls) == 1, tostring(AssignedUrls[0]), ""), UriArg)
+    | project Timestamp = TimeGenerated, DeviceId, DeviceName, ReportId, PsKey = ProcessUniqueId, RequestIndex, DownloadUrl,
+        IsCradle = Pipeline matches regex @"\|\s*(?:iex|invoke-expression)(?:[\s|)}""']|$)";
