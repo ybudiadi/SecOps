@@ -51,7 +51,7 @@ var correlation = 'let SourceRules = print Names = dynamic(${sourceNames}) | mv-
 var correlationSeverities = ['Medium', 'High']
 var schedule = {
   enabled: enableRules
-  queryFrequency: 'PT30M'
+  queryFrequency: 'PT1H'
   queryPeriod: 'P2D'
   triggerOperator: 'GreaterThan'
   triggerThreshold: 0
